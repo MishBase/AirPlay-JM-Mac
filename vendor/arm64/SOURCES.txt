@@ -1,0 +1,4 @@
+UxPlay: https://github.com/FDH2/UxPlay (revision 248d3c270addc999dca151b765c7ba4868627d46)
+GStreamer: https://gstreamer.freedesktop.org/
+FFmpeg: https://ffmpeg.org/
+Homebrew formula source: https://github.com/Homebrew/homebrew-core

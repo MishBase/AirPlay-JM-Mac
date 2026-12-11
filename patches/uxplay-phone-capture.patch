@@ -1,0 +1,681 @@
+diff --git a/lib/raop.c b/lib/raop.c
+index d7055f7..53a5943 100644
+--- a/lib/raop.c
++++ b/lib/raop.c
+@@ -31,6 +31,7 @@
+ #include "compat.h"
+ #include "raop_rtp_mirror.h"
+ #include "raop_ntp.h"
++#include "raop_events.h"
+ #include "sdp.h"
+ 
+ /* libplist-2.3.0  API change */
+@@ -43,6 +44,7 @@ static void plist_mem_free(void *ptr) {
+ #endif
+ 
+ struct raop_s {
++    raop_events_t *events;
+     /* Callbacks for audio and video */
+     raop_callbacks_t callbacks;
+ 
+@@ -101,6 +103,7 @@ struct raop_s {
+ };
+ 
+ struct raop_conn_s {
++    raop_events_t *raop_events;
+     raop_t *raop;
+     raop_ntp_t *raop_ntp;
+     raop_rtp_t *raop_rtp;
+@@ -567,6 +570,10 @@ conn_destroy(void *ptr) {
+         /* This is done in case TEARDOWN was not called */
+         raop_rtp_mirror_destroy(conn->raop_rtp_mirror);
+     }
++    if (conn->raop_events) {
++        if (raop->events == conn->raop_events) raop->events = NULL;
++        raop_events_destroy(conn->raop_events);
++    }
+     if (conn->raop_ntp) {
+         raop_ntp_destroy(conn->raop_ntp);
+     }
+@@ -704,6 +711,11 @@ raop_init2(raop_t *raop, int nohold, const char *device_id, const char *keyfile)
+     return 0;
+ }
+ 
++int
++raop_request_keyframe(raop_t *raop) {
++    return raop ? raop_events_force_keyframe(raop->events) : -1;
++}
++
+ void
+ raop_destroy(raop_t *raop) {
+     if (raop) {
+diff --git a/lib/raop.h b/lib/raop.h
+index dd9c774..6699b4d 100644
+--- a/lib/raop.h
++++ b/lib/raop.h
+@@ -152,6 +152,7 @@ RAOP_API int raop_is_running(raop_t *raop);
+ RAOP_API void raop_stop_httpd(raop_t *raop);
+ RAOP_API void raop_set_dnssd(raop_t *raop, dnssd_t *dnssd);
+ RAOP_API void raop_destroy(raop_t *raop);
++RAOP_API int raop_request_keyframe(raop_t *raop);
+ RAOP_API void raop_remove_known_connections(raop_t * raop);
+ RAOP_API void raop_remove_hls_connections(raop_t * raop);
+ RAOP_API void raop_destroy_airplay_video(raop_t *raop, int id);
+diff --git a/lib/raop_handlers.h b/lib/raop_handlers.h
+index f8f7b66..ccb7b5c 100644
+--- a/lib/raop_handlers.h
++++ b/lib/raop_handlers.h
+@@ -974,8 +974,11 @@ raop_handler_setup(raop_conn_t *conn,
+         conn->raop_rtp_mirror = raop_rtp_mirror_init(raop->logger, &raop->callbacks,
+                                                      conn->raop_ntp, remote, conn->remotelen, aeskey);
+ 
+-        /* the event port is not used in mirror mode or audio mode */
+         unsigned short event_port = 0;
++        if (!conn->raop_events) {
++            conn->raop_events = raop_events_init(raop->logger, conn->remotelen == 16, &event_port);
++            if (conn->raop_events) raop->events = conn->raop_events;
++        }
+         plist_t res_event_port_node = plist_new_uint(event_port);
+         plist_t res_timing_port_node = plist_new_uint(timing_lport);
+         plist_dict_set_item(res_root_node, "timingPort", res_timing_port_node);
+diff --git a/renderers/mux_renderer.c b/renderers/mux_renderer.c
+index 82fcc02..eeed9e8 100644
+--- a/renderers/mux_renderer.c
++++ b/renderers/mux_renderer.c
+@@ -28,8 +28,14 @@ static const char *output_filename = NULL;
+ static int file_count = 0;
+ static gboolean no_audio = FALSE;
+ static gboolean no_video = FALSE;
++static gboolean allow_audio = FALSE;
+ static gboolean audio_is_alac = FALSE;
+ static gboolean video_is_h265 = FALSE;
++static gboolean capture_enabled = FALSE;
++static gboolean codec_ready = FALSE;
++static guint64 capture_video_packets = 0;
++static guint64 capture_audio_packets = 0;
++static gboolean waiting_for_keyframe = FALSE;
+ 
+ typedef struct mux_renderer_s {
+     GstElement *pipeline;
+@@ -41,6 +47,7 @@ typedef struct mux_renderer_s {
+     GstClockTime first_video_time;
+     GstClockTime first_audio_time;
+     gboolean audio_started;
++    GstClockTime audio_gap_end;
+     gboolean is_alac;
+     gboolean is_h265;
+ } mux_renderer_t;
+@@ -54,11 +61,36 @@ static const char aac_eld_caps[] = "audio/mpeg,mpegversion=(int)4,channels=(int)
+ static const char alac_caps[] = "audio/x-alac,mpegversion=(int)4,channels=(int)2,rate=(int)44100,stream-format=raw,codec_data=(buffer)"
+                                 "00000024""616c6163""00000000""00000160""0010280a""0e0200ff""00000000""00000000""0000ac44";
+ 
++static gboolean has_codec_keyframe(const unsigned char *data, int data_len) {
++    gboolean has_sps = FALSE, has_pps = FALSE, has_idr = FALSE, has_vps = FALSE;
++    for (int i = 0; i + 4 < data_len; i++) {
++        if (data[i] != 0 || data[i + 1] != 0) continue;
++        int header = -1;
++        if (data[i + 2] == 1) header = i + 3;
++        else if (data[i + 2] == 0 && data[i + 3] == 1) header = i + 4;
++        if (header < 0 || header >= data_len) continue;
++        int type = video_is_h265 ? (data[header] >> 1) & 0x3f : data[header] & 0x1f;
++        if (video_is_h265) {
++            if (type == 32) has_vps = TRUE;
++            if (type == 33) has_sps = TRUE;
++            if (type == 34) has_pps = TRUE;
++            if (type == 19 || type == 20) has_idr = TRUE;
++        } else {
++            if (type == 7) has_sps = TRUE;
++            if (type == 8) has_pps = TRUE;
++            if (type == 5) has_idr = TRUE;
++        }
++    }
++    return has_sps && has_pps && has_idr && (!video_is_h265 || has_vps);
++}
++
+ /* called once when uxplay first starts */
+ void mux_renderer_init(logger_t *render_logger, const char *filename, bool use_audio, bool use_video) {
+     logger = render_logger;
+     no_audio = !use_audio;
++    allow_audio = use_audio;
+     no_video = !use_video;
++    waiting_for_keyframe = FALSE;
+     if (no_audio && no_video) {
+         logger_log(logger, LOGGER_INFO, "both audio and video rendering are disabled: nothing to record: (not starting mux renderer)");
+         return;
+@@ -69,6 +101,8 @@ void mux_renderer_init(logger_t *render_logger, const char *filename, bool use_a
+     }
+     output_filename = filename ;
+     file_count = 0;
++    capture_enabled = FALSE;
++    codec_ready = FALSE;
+     logger_log(logger, LOGGER_INFO, "Mux renderer initialized: %s", output_filename);
+ }
+ 
+@@ -78,6 +112,7 @@ void mux_renderer_start(void) {
+     GstCaps *video_caps = NULL;
+     GstCaps *audio_caps = NULL;
+ 
++    if (!capture_enabled || !codec_ready || waiting_for_keyframe) return;
+     if (renderer && renderer->pipeline) {
+         logger_log(logger, LOGGER_DEBUG, "Mux renderer already running");
+         return;
+@@ -90,6 +125,9 @@ void mux_renderer_start(void) {
+     renderer->first_video_time = GST_CLOCK_TIME_NONE;
+     renderer->first_audio_time = GST_CLOCK_TIME_NONE;
+     renderer->audio_started = FALSE;
++    renderer->audio_gap_end = 0;
++    capture_video_packets = 0;
++    capture_audio_packets = 0;
+     renderer->pipeline = NULL;
+     renderer->video_appsrc = NULL;
+     renderer->audio_appsrc = NULL;
+@@ -152,8 +190,7 @@ void mux_renderer_start(void) {
+     g_string_append(launch,
+                     "mp4mux name=mux fragment-duration=2000 "
+                     "fragment-mode=first-moov-then-finalise "
+-                    "! filesink name=filesink location=");
+-    g_string_append(launch, filename->str);
++                    "! filesink name=filesink");
+ 
+     logger_log(logger, LOGGER_DEBUG, "created Mux pipeline: %s", launch->str);
+ 
+@@ -163,7 +200,7 @@ void mux_renderer_start(void) {
+     if (error) {
+         logger_log(logger, LOGGER_ERR, "Mux pipeline error: %s", error->message);
+         g_clear_error(&error);
+-        g_free(filename);
++        g_string_free(filename, TRUE);
+         return;
+     }
+ 
+@@ -190,9 +227,12 @@ void mux_renderer_start(void) {
+     }
+ 
+     renderer->filesink = gst_bin_get_by_name(GST_BIN(renderer->pipeline), "filesink");
++    g_object_set(renderer->filesink, "location", filename->str, NULL);
+     renderer->bus = gst_element_get_bus(renderer->pipeline);
+ 
+-    gst_element_set_state(renderer->pipeline, GST_STATE_PLAYING);
++    if (gst_element_set_state(renderer->pipeline, GST_STATE_PLAYING) == GST_STATE_CHANGE_FAILURE) {
++        logger_log(logger, LOGGER_ERR, "Mux pipeline could not start");
++    }
+     logger_log(logger, LOGGER_INFO, "Started recording to: %s", filename->str);
+     g_string_free(filename, TRUE);
+ }
+@@ -208,6 +248,7 @@ void mux_renderer_choose_audio_codec(unsigned char audio_ct) {
+         mux_renderer_destroy();
+     }
+     if (audio_ct == 2) {
++        codec_ready = TRUE;
+         mux_renderer_start();
+     }
+ }
+@@ -215,12 +256,26 @@ void mux_renderer_choose_audio_codec(unsigned char audio_ct) {
+ /* called by video_set_codec calback in uxplay.cpp, from raop_rtp_mirror */
+ void mux_renderer_choose_video_codec(bool is_h265) {
+     video_is_h265 = is_h265;
++    codec_ready = TRUE;
+     if (renderer && renderer->pipeline && renderer->is_h265 != video_is_h265) {
+         logger_log(logger, LOGGER_DEBUG, "Video codec changed, recreating mux renderer");
+         mux_renderer_destroy();
+     }
+     logger_log(logger, LOGGER_DEBUG, "Mux renderer video codec: h265=%s", is_h265 ? "true" : "false");
+-    mux_renderer_start();
++    if (!waiting_for_keyframe) mux_renderer_start();
++}
++
++void mux_renderer_set_capture(bool enabled) {
++    if (capture_enabled == enabled) return;
++    capture_enabled = enabled;
++    if (enabled) {
++        waiting_for_keyframe = TRUE;
++        no_audio = !allow_audio;
++    }
++    else {
++        waiting_for_keyframe = FALSE;
++        mux_renderer_stop();
++    }
+ }
+ 
+ /* called by video_process callback in uxplay.cpp*/
+@@ -228,7 +283,17 @@ void mux_renderer_push_video(unsigned char *data, int data_len, uint64_t ntp_tim
+     if (no_video) {
+         return;
+     }
++    gboolean configured_keyframe = has_codec_keyframe(data, data_len);
++    if (waiting_for_keyframe) {
++        if (!configured_keyframe) return;
++        waiting_for_keyframe = FALSE;
++        mux_renderer_start();
++        logger_log(logger, LOGGER_INFO, "Recorder started at fresh phone keyframe");
++    }
+     if (!renderer || !renderer->pipeline || !renderer->video_appsrc) return;
++    if (capture_video_packets++ == 0) {
++        logger_log(logger, LOGGER_INFO, "Recorder received first phone video packet (%d bytes)", data_len);
++    }
+ 
+     GstBuffer *buffer = gst_buffer_new_allocate(NULL, data_len, NULL);
+     if (!buffer) {
+@@ -244,7 +309,14 @@ void mux_renderer_push_video(unsigned char *data, int data_len, uint64_t ntp_tim
+     GstClockTime pts = (GstClockTime)ntp_time - renderer->base_time;
+     GST_BUFFER_PTS(buffer) = pts;
+     GST_BUFFER_DTS(buffer) = pts;
+-    gst_app_src_push_buffer(GST_APP_SRC(renderer->video_appsrc), buffer);
++    GstFlowReturn flow = gst_app_src_push_buffer(GST_APP_SRC(renderer->video_appsrc), buffer);
++    if (flow != GST_FLOW_OK) logger_log(logger, LOGGER_ERR, "Recorder video push failed: %s", gst_flow_get_name(flow));
++    if (renderer->audio_appsrc && !renderer->audio_started &&
++        pts > renderer->audio_gap_end + GST_SECOND / 2) {
++        GstClockTime end = pts;
++        GstEvent *gap = gst_event_new_gap(renderer->audio_gap_end, end - renderer->audio_gap_end);
++        if (gst_element_send_event(renderer->audio_appsrc, gap)) renderer->audio_gap_end = end;
++    }
+ }
+ 
+ /* called by audio_process callback in uxplay.cpp*/
+@@ -253,29 +325,13 @@ void mux_renderer_push_audio(unsigned char *data, int data_len, uint64_t ntp_tim
+         return;
+     }
+     if (!renderer || !renderer->pipeline || !renderer->audio_appsrc) return;
++    if (capture_audio_packets++ == 0) {
++        logger_log(logger, LOGGER_INFO, "Recorder received first phone audio packet (%d bytes)", data_len);
++    }
+ 
+     if (!renderer->audio_started && renderer->first_video_time != GST_CLOCK_TIME_NONE) {
+         renderer->audio_started = TRUE;
+         renderer->first_audio_time = (GstClockTime)ntp_time;
+-        if (renderer->first_audio_time > renderer->first_video_time) {
+-            GstClockTime silence_duration = renderer->first_audio_time - renderer->first_video_time;
+-            guint64 num_samples = (silence_duration * 44100) / GST_SECOND;
+-            gsize silence_size = num_samples * 2 * 2;            
+-            GstBuffer *silence_buffer = gst_buffer_new_allocate(NULL, silence_size, NULL);
+-            if (silence_buffer) {
+-                GstMapInfo map;
+-                if (gst_buffer_map(silence_buffer, &map, GST_MAP_WRITE)) {
+-                    memset(map.data, 0, map.size);
+-                    gst_buffer_unmap(silence_buffer, &map);
+-                }
+-                GST_BUFFER_PTS(silence_buffer) = 0;
+-                GST_BUFFER_DTS(silence_buffer) = 0;
+-                GST_BUFFER_DURATION(silence_buffer) = silence_duration;
+-                gst_app_src_push_buffer(GST_APP_SRC(renderer->audio_appsrc), silence_buffer);
+-                logger_log(logger, LOGGER_DEBUG, "Inserted %.2f seconds of silence before audio", 
+-                          (double)silence_duration / GST_SECOND);
+-            }
+-        }
+     }
+ 
+     GstBuffer *buffer = gst_buffer_new_allocate(NULL, data_len, NULL);
+@@ -291,7 +347,8 @@ void mux_renderer_push_audio(unsigned char *data, int data_len, uint64_t ntp_tim
+     GST_BUFFER_PTS(buffer) = pts;
+     GST_BUFFER_DTS(buffer) = pts;
+ 
+-    gst_app_src_push_buffer(GST_APP_SRC(renderer->audio_appsrc), buffer);
++    GstFlowReturn flow = gst_app_src_push_buffer(GST_APP_SRC(renderer->audio_appsrc), buffer);
++    if (flow != GST_FLOW_OK) logger_log(logger, LOGGER_ERR, "Recorder audio push failed: %s", gst_flow_get_name(flow));
+ }
+ 
+ /* called by conn_destroy callback in uxplay.cpp, and when video resets */
+@@ -308,8 +365,19 @@ void mux_renderer_stop(void) {
+     GstMessage *msg = gst_bus_timed_pop_filtered(renderer->bus, 5 * GST_SECOND,
+         GST_MESSAGE_EOS | GST_MESSAGE_ERROR);
+     if (msg) {
++        if (GST_MESSAGE_TYPE(msg) == GST_MESSAGE_ERROR) {
++            GError *error = NULL;
++            gchar *detail = NULL;
++            gst_message_parse_error(msg, &error, &detail);
++            logger_log(logger, LOGGER_ERR, "Mux pipeline error: %s (%s)", error ? error->message : "unknown", detail ? detail : "no detail");
++            g_clear_error(&error);
++            g_free(detail);
++        }
+         gst_message_unref(msg);
++    } else {
++        logger_log(logger, LOGGER_WARNING, "Mux pipeline did not reach EOS within five seconds");
+     }
++    logger_log(logger, LOGGER_INFO, "Recorder received %llu video and %llu audio packets", (unsigned long long) capture_video_packets, (unsigned long long) capture_audio_packets);
+ 
+     gst_element_set_state(renderer->pipeline, GST_STATE_NULL);
+ 
+@@ -330,8 +398,6 @@ void mux_renderer_stop(void) {
+ 
+     renderer->base_time = GST_CLOCK_TIME_NONE;
+     logger_log(logger, LOGGER_INFO, "Stopped recording");
+-    audio_is_alac = FALSE;
+-    video_is_h265 = FALSE;
+ }
+ 
+ void mux_renderer_destroy(void) {
+diff --git a/renderers/mux_renderer.h b/renderers/mux_renderer.h
+index 97a1642..6b18b55 100644
+--- a/renderers/mux_renderer.h
++++ b/renderers/mux_renderer.h
+@@ -32,6 +32,7 @@ extern "C" {
+ void mux_renderer_init(logger_t *logger, const char *filename, bool use_audio, bool use_video);
+ void mux_renderer_choose_audio_codec(unsigned char audio_ct);
+ void mux_renderer_choose_video_codec(bool is_h265);
++void mux_renderer_set_capture(bool enabled);
+ void mux_renderer_push_video(unsigned char *data, int data_len, uint64_t ntp_time);
+ void mux_renderer_push_audio(unsigned char *data, int data_len, uint64_t ntp_time);
+ void mux_renderer_stop(void);
+diff --git a/uxplay.cpp b/uxplay.cpp
+index 38dd417..e40c8e0 100644
+--- a/uxplay.cpp
++++ b/uxplay.cpp
+@@ -216,6 +216,28 @@ static std::string audio_rtp_pipeline = "";
+ static GMainLoop *gmainloop = NULL;
+ static bool mux_to_file = false;
+ static std::string mux_filename = "recording";
++static GMutex jm_mux_mutex;
++#ifndef _WIN32
++static volatile sig_atomic_t jm_capture_requested = 0;
++static void jm_capture_start(int) { jm_capture_requested = 1; }
++static void jm_capture_stop(int) { jm_capture_requested = 0; }
++static gboolean jm_capture_poll(gpointer) {
++    static bool was_capturing = false;
++    if (mux_to_file) {
++        g_mutex_lock(&jm_mux_mutex);
++        bool capturing = jm_capture_requested != 0;
++        mux_renderer_set_capture(capturing);
++        if (capturing && !was_capturing) {
++            if (raop_request_keyframe(raop) != 0) {
++                fprintf(stderr, "AirPlay JM: Could not request a fresh phone keyframe\n");
++            }
++        }
++        was_capturing = capturing;
++        g_mutex_unlock(&jm_mux_mutex);
++    }
++    return G_SOURCE_CONTINUE;
++}
++#endif
+ static bool raspberry_pi_hls_support = false;
+ static std::string custom_profile_string = "";
+ 
+@@ -872,6 +894,9 @@ static void main_loop()  {
+     missed_feedback = 0;
+     guint feedback_watch_id = g_timeout_add_seconds(1, (GSourceFunc) feedback_callback, (gpointer) loop);
+     guint reset_watch_id = g_timeout_add(100, (GSourceFunc) reset_callback, (gpointer) loop);
++#ifndef _WIN32
++    guint jm_capture_watch_id = g_timeout_add(100, jm_capture_poll, NULL);
++#endif
+ 
+ #ifdef EXTERNAL_DNS_SD
+     guint dnssd_watch_id[2] = { 0 };
+@@ -926,6 +951,7 @@ static void main_loop()  {
+     if (sigint_watch_id > 0) g_source_remove(sigint_watch_id);
+     if (sigterm_watch_id > 0) g_source_remove(sigterm_watch_id);
+     if (sighup_watch_id > 0) g_source_remove(sighup_watch_id);
++    if (jm_capture_watch_id > 0) g_source_remove(jm_capture_watch_id);
+ #endif
+ 
+ #ifdef EXTERNAL_DNS_SD
+@@ -2692,8 +2718,11 @@ extern "C" int video_set_codec_and_size(void *cls, video_codec_t codec, unsigned
+                                         unsigned short height_source, unsigned short x_offset,
+                                         unsigned short y_offset, unsigned short width, unsigned short height) {
+     bool video_is_h265 = (codec == VIDEO_CODEC_H265);
++    LOGI("Phone video stream: %ux%u", width, height);
+     if (mux_to_file) {
++        g_mutex_lock(&jm_mux_mutex);
+         mux_renderer_choose_video_codec(video_is_h265);
++        g_mutex_unlock(&jm_mux_mutex);
+     }
+     if (!use_video) {
+         return 0;
+@@ -2758,6 +2787,7 @@ extern "C" void conn_destroy (void *cls) {
+     open_connections--;
+     LOGD("Open connections: %i", open_connections);
+     if (open_connections == 0) {
++        LOGI("Phone connection ended");
+         remote_clock_offset = 0;
+         if (use_audio) {
+             audio_renderer_stop();
+@@ -2766,7 +2796,9 @@ extern "C" void conn_destroy (void *cls) {
+             remove (dacpfile.c_str());
+         }
+         if (mux_to_file) {
++            g_mutex_lock(&jm_mux_mutex);
+             mux_renderer_stop();
++            g_mutex_unlock(&jm_mux_mutex);
+         }
+     }
+ }
+@@ -2825,7 +2857,9 @@ extern "C" void audio_process (void *cls, raop_ntp_t *ntp, audio_decode_struct *
+         dump_audio_to_file(data->data, data->data_len, (data->data)[0] & 0xf0);
+     }
+     if (mux_to_file) {
++        g_mutex_lock(&jm_mux_mutex);
+         mux_renderer_push_audio(data->data, data->data_len, data->ntp_time_remote);
++        g_mutex_unlock(&jm_mux_mutex);
+     }
+     if (use_audio) {
+         if (!remote_clock_offset) {
+@@ -2860,7 +2894,9 @@ extern "C" void video_process (void *cls, raop_ntp_t *ntp, video_decode_struct *
+         dump_video_to_file(data->data, data->data_len);
+     }
+     if (mux_to_file) {
++        g_mutex_lock(&jm_mux_mutex);
+         mux_renderer_push_video(data->data, data->data_len, data->ntp_time_remote);
++        g_mutex_unlock(&jm_mux_mutex);
+     }
+     if (use_video) {
+         if (!remote_clock_offset) {
+@@ -2994,7 +3030,9 @@ extern "C" void audio_get_format (void *cls, unsigned char *ct, unsigned short *
+     }
+ 
+     if (mux_to_file) {
++        g_mutex_lock(&jm_mux_mutex);
+         mux_renderer_choose_audio_codec(*ct);
++        g_mutex_unlock(&jm_mux_mutex);
+     }
+ 
+     if (coverart_filename.length()) {
+@@ -3431,9 +3469,12 @@ int main (int argc, char *argv[]) {
+         exit(1);
+     }
+ #else
++    setvbuf(stdout, NULL, _IOLBF, 0);
+     signal(SIGINT, CtrlHandler);
+     signal(SIGTERM, CtrlHandler);
+     signal(SIGHUP, CtrlHandler);
++    signal(SIGUSR1, jm_capture_start);
++    signal(SIGUSR2, jm_capture_stop);
+ #endif
+ 
+ #ifdef __OpenBSD__
+diff --git a/lib/raop_events.c b/lib/raop_events.c
+new file mode 100644
+index 0000000..dd3f863
+--- /dev/null
++++ b/lib/raop_events.c
+@@ -0,0 +1,158 @@
++/*
++ * raop_events: the AirPlay "event channel", receiver to client (see raop_events.h).
++ *
++ * Copyright (c) 2026 Parker Wahle
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ */
++
++#include "raop_events.h"
++
++#include <stdbool.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "compat.h"
++#include "sockets.h"
++#include "netutils.h"
++#include "threads.h"
++#include "plist/plist.h"
++
++struct raop_events_s {
++    logger_t *logger;
++    int listen_sock;
++    int sock; /* the client's connection, or -1 */
++    unsigned int cseq;
++    bool running;
++    thread_handle_t thread;
++    mutex_handle_t lock;
++};
++
++/* Logs what the client sends on the channel and answers its RTSP requests.
++ * Anything that isn't readable RTSP means the channel is encrypted. */
++static void handle_incoming(raop_events_t *events, const char *buf, int len) {
++    char line[256];
++    int n = len < (int) sizeof line - 1 ? len : (int) sizeof line - 1;
++    bool text = len >= 4 && (!strncmp(buf, "RTSP", 4) || !strncmp(buf, "POST", 4) || !strncmp(buf, "GET ", 4));
++    if (!text) {
++        logger_log(events->logger, LOGGER_INFO, "raop_events: %d bytes not readable as RTSP (encrypted?)", len);
++        return;
++    }
++    memcpy(line, buf, n);
++    line[n] = '\0';
++    for (char *p = line; *p; p++) {
++        if (*p == '\r' || *p == '\n') *p = ' ';
++    }
++    logger_log(events->logger, LOGGER_INFO, "raop_events: received: %s", line);
++    if (strncmp(buf, "RTSP", 4) != 0) {
++        /* a request from the client: acknowledge it */
++        const char *cseq = strstr(buf, "CSeq:");
++        char reply[96];
++        int cseq_value = cseq ? atoi(cseq + 5) : 0;
++        int rlen = snprintf(reply, sizeof reply, "RTSP/1.0 200 OK\r\nCSeq: %d\r\n\r\n", cseq_value);
++        MUTEX_LOCK(events->lock);
++        if (events->sock >= 0) send(events->sock, reply, rlen, 0);
++        MUTEX_UNLOCK(events->lock);
++    }
++}
++
++static THREAD_RETVAL events_thread(void *arg) {
++    raop_events_t *events = arg;
++    while (events->running) {
++        fd_set fds;
++        struct timeval tv = {0, 500000};
++        int fd = events->sock >= 0 ? events->sock : events->listen_sock;
++        FD_ZERO(&fds);
++        FD_SET(fd, &fds);
++        if (select(fd + 1, &fds, NULL, NULL, &tv) <= 0) continue;
++        if (fd == events->listen_sock) {
++            int s = accept(events->listen_sock, NULL, NULL);
++            if (s >= 0) {
++                MUTEX_LOCK(events->lock);
++                events->sock = s;
++                MUTEX_UNLOCK(events->lock);
++                logger_log(events->logger, LOGGER_INFO, "raop_events: client connected to the event channel");
++            }
++        } else {
++            char buf[2048];
++            int len = (int) recv(fd, buf, sizeof buf, 0);
++            if (len <= 0) {
++                logger_log(events->logger, LOGGER_INFO, "raop_events: client closed the event channel");
++                MUTEX_LOCK(events->lock);
++                CLOSESOCKET(events->sock);
++                events->sock = -1;
++                MUTEX_UNLOCK(events->lock);
++                continue;
++            }
++            handle_incoming(events, buf, len);
++        }
++    }
++    return 0;
++}
++
++raop_events_t *raop_events_init(logger_t *logger, int use_ipv6, unsigned short *port) {
++    raop_events_t *events = calloc(1, sizeof *events);
++    unsigned short p = 0;
++    if (!events) return NULL;
++    events->logger = logger;
++    events->sock = -1;
++    events->listen_sock = netutils_init_socket(&p, use_ipv6, 0);
++    if (events->listen_sock < 0 || listen(events->listen_sock, 1) < 0) {
++        if (events->listen_sock >= 0) CLOSESOCKET(events->listen_sock);
++        free(events);
++        return NULL;
++    }
++    MUTEX_CREATE(events->lock);
++    events->running = true;
++    THREAD_CREATE(events->thread, events_thread, events);
++    *port = p;
++    logger_log(logger, LOGGER_INFO, "raop_events: event channel listening on TCP port %u", p);
++    return events;
++}
++
++void raop_events_destroy(raop_events_t *events) {
++    if (!events) return;
++    events->running = false;
++    THREAD_JOIN(events->thread);
++    if (events->sock >= 0) CLOSESOCKET(events->sock);
++    CLOSESOCKET(events->listen_sock);
++    MUTEX_DESTROY(events->lock);
++    free(events);
++}
++
++int raop_events_force_keyframe(raop_events_t *events) {
++    char header[256];
++    char *body = NULL;
++    uint32_t body_len = 0;
++    int header_len, ret = -1;
++    plist_t root;
++    if (!events) return -1;
++    root = plist_new_dict();
++    plist_dict_set_item(root, "type", plist_new_string("forceKeyFrame"));
++    plist_to_bin(root, &body, &body_len);
++    plist_free(root);
++    MUTEX_LOCK(events->lock);
++    if (events->sock >= 0 && body) {
++        header_len = snprintf(header, sizeof header,
++                              "POST /command RTSP/1.0\r\nCSeq: %u\r\n"
++                              "Content-Type: application/x-apple-binary-plist\r\nContent-Length: %u\r\n\r\n",
++                              ++events->cseq, body_len);
++        if (send(events->sock, header, header_len, 0) == header_len &&
++            send(events->sock, body, body_len, 0) == (int) body_len) {
++            ret = 0;
++        }
++    }
++    MUTEX_UNLOCK(events->lock);
++    logger_log(events->logger, LOGGER_INFO, "raop_events: forceKeyFrame %s", ret == 0 ? "sent" : "not sent (no client)");
++    plist_mem_free(body);
++    return ret;
++}
+diff --git a/lib/raop_events.h b/lib/raop_events.h
+new file mode 100644
+index 0000000..e734beb
+--- /dev/null
++++ b/lib/raop_events.h
+@@ -0,0 +1,29 @@
++/*
++ * raop_events: the AirPlay "event channel", receiver to sender.
++ *
++ * Apple's receivers return an eventPort in the first SETUP response; the
++ * client connects to it, and the receiver sends RTSP requests over it. One of
++ * them, "forceKeyFrame" (POST /command), asks the client for an IDR frame:
++ * CarPlay receivers use it. Mirroring clients send a single IDR per session
++ * otherwise, which some decoders and players can't live with.
++ *
++ * This program is free software; you can redistribute it and/or modify it
++ * under the terms of the GNU Lesser General Public License as published by
++ * the Free Software Foundation; either version 2.1 of the License, or (at
++ * your option) any later version.
++ */
++#ifndef RAOP_EVENTS_H
++#define RAOP_EVENTS_H
++
++#include "logger.h"
++
++typedef struct raop_events_s raop_events_t;
++
++/* Listens on a new TCP port (returned in *port) for the client's connection. */
++raop_events_t *raop_events_init(logger_t *logger, int use_ipv6, unsigned short *port);
++void raop_events_destroy(raop_events_t *events);
++
++/* Sends "forceKeyFrame". Returns 0 if sent, -1 if the client hasn't connected. */
++int raop_events_force_keyframe(raop_events_t *events);
++
++#endif

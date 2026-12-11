@@ -1,0 +1,592 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>AirPlay JM — macOS</title>
+<style>
+  :root {
+    --bg: #0B1120;
+    --panel: #0F172A;
+    --card: #1E293B;
+    --border: #334155;
+    --text: #F8FAFC;
+    --muted: #94A3B8;
+    --accent: #38BDF8;
+    --accent-dark: #0284C7;
+    --green: #10B981;
+    --red: #F43F5E;
+    --red-dark: #9F1239;
+  }
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", sans-serif; }
+  body { background: var(--bg); color: var(--text); height: 100vh; display: flex; flex-direction: column; overflow: hidden; }
+
+  /* Top Bar */
+  .topbar {
+    height: 60px; background: var(--panel); border-bottom: 1px solid var(--card);
+    padding: 0 16px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0;
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .logo { width: 34px; height: 34px; border-radius: 9px; background: var(--accent-dark); display: flex; align-items: center; justify-content: center; font-size: 17px; }
+  .brand-title { font-weight: 700; font-size: 15px; }
+  .brand-sub { font-size: 10.5px; color: var(--muted); }
+  .pill {
+    display: inline-flex; align-items: center; gap: 7px; padding: 5px 11px; border-radius: 14px;
+    font-size: 12px; font-weight: 600; border: 1px solid var(--border); background: var(--card);
+  }
+  .pill.ready { background: #132A23; border-color: var(--green); color: #D1FAE5; }
+  .pill.stream { background: #0C4A6E; border-color: var(--accent); color: #E0F2FE; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--muted); }
+  .pill.ready .dot { background: var(--green); }
+  .pill.stream .dot { background: var(--accent); }
+  .feedback { color: var(--accent); font-size: 12.5px; flex: 1; text-align: center; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; padding: 0 10px; }
+  .btn-row { display: flex; align-items: center; gap: 8px; }
+
+  button {
+    background: var(--card); color: var(--text); border: 1px solid var(--border); border-radius: 8px;
+    padding: 7px 12px; font-size: 12.5px; font-weight: 600; cursor: pointer; transition: opacity .15s;
+  }
+  button:hover { opacity: 0.88; }
+  button:active { opacity: 0.72; }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  button.primary { background: var(--accent-dark); border-color: var(--accent); }
+  button.danger { background: var(--red-dark); border-color: var(--red); }
+  button.recording { background: #DC2626; border-color: #FB7185; }
+  button.small { padding: 4px 8px; font-size: 11px; }
+
+  /* Main Content */
+  .main { flex: 1; display: flex; overflow: hidden; }
+  .stage {
+    flex: 1; background: #050914; display: flex; align-items: center; justify-content: center;
+    padding: 24px; overflow-y: auto;
+  }
+  .standby-card {
+    width: 100%; max-width: 560px; background: var(--panel); border: 1px solid var(--card);
+    border-radius: 16px; padding: 28px; text-align: center;
+  }
+  .big-icon {
+    width: 66px; height: 66px; border-radius: 18px; background: #0C4A6E;
+    display: flex; align-items: center; justify-content: center; font-size: 30px; margin: 0 auto 14px;
+  }
+  .standby-card h2 { font-size: 21px; margin-bottom: 6px; }
+  .standby-name { color: var(--accent); font-weight: 600; font-size: 15px; margin-bottom: 12px; }
+  .standby-desc { color: var(--muted); font-size: 13px; line-height: 1.45; margin-bottom: 18px; }
+  .sub-box {
+    background: var(--bg); border: 1px solid var(--card); border-radius: 10px;
+    padding: 13px; text-align: left; margin-bottom: 12px;
+  }
+  .sub-box label { display: block; font-size: 12px; color: #CBD5E1; font-weight: 600; margin-bottom: 7px; }
+  .inline-row { display: flex; gap: 8px; }
+  .info-line { font-size: 12.5px; color: #CBD5E1; margin-bottom: 4px; }
+  .info-line.muted { color: #64748B; font-size: 12px; margin-bottom: 0; }
+  .warn-banner {
+    background: #451A03; border: 1px solid #F59E0B; color: #FEF3C7; border-radius: 8px;
+    padding: 10px 12px; font-size: 12px; text-align: left; margin-bottom: 12px; display: none;
+  }
+
+  /* Settings Sidebar */
+  .sidebar {
+    width: 375px; background: var(--panel); border-left: 1px solid var(--card);
+    display: flex; flex-direction: column; flex-shrink: 0;
+  }
+  .sidebar.hidden { display: none; }
+  .sidebar-header {
+    padding: 12px 16px; border-bottom: 1px solid var(--card);
+    display: flex; align-items: center; justify-content: space-between; font-weight: 700; font-size: 14.5px;
+  }
+  .sidebar-scroll { flex: 1; overflow-y: auto; padding: 14px; }
+  .sidebar-footer { padding: 10px 14px; border-top: 1px solid var(--card); background: var(--bg); }
+  .section { background: var(--card); border-radius: 10px; padding: 13px; margin-bottom: 12px; }
+  .section-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+  .section-title { color: var(--accent); font-size: 13px; font-weight: 700; }
+  .field { margin-bottom: 10px; }
+  .field:last-child { margin-bottom: 0; }
+  .field-label { display: flex; justify-content: space-between; font-size: 12px; color: #CBD5E1; margin-bottom: 5px; }
+  .grid-2 { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+
+  input[type="text"], select {
+    width: 100%; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 7px; padding: 8px 10px; font-size: 12.5px; outline: none;
+  }
+  input[type="text"]:focus, select:focus { border-color: var(--accent); }
+  input[type="range"] { width: 100%; accent-color: var(--accent); cursor: pointer; }
+
+  .toggle { display: flex; align-items: center; gap: 9px; cursor: pointer; font-size: 12.5px; color: #E2E8F0; user-select: none; }
+  .toggle input { width: 16px; height: 16px; accent-color: var(--accent); cursor: pointer; }
+
+  .logs-box {
+    width: 100%; height: 150px; background: #060A14; color: var(--muted); border: 1px solid var(--border);
+    border-radius: 7px; padding: 8px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 11px; resize: vertical; white-space: pre-wrap; overflow-y: auto;
+  }
+
+  /* Bottom Bar */
+  .bottombar {
+    height: 66px; background: var(--panel); border-top: 1px solid var(--card);
+    padding: 0 16px; display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-shrink: 0;
+  }
+  .rec-badge {
+    display: none; align-items: center; gap: 6px; padding: 6px 10px; border-radius: 8px;
+    background: #4C0519; border: 1px solid var(--red); color: #FFE4E6;
+    font-family: ui-monospace, Menlo, monospace; font-size: 13px; font-weight: 700;
+  }
+  .rec-badge.active { display: inline-flex; }
+  .rec-dot { width: 8px; height: 8px; border-radius: 50%; background: #FB7185; }
+  .mic-pill {
+    display: inline-flex; align-items: center; gap: 8px; background: var(--card);
+    border: 1px solid var(--border); border-radius: 8px; padding: 7px 11px;
+  }
+  .full-btn { width: 100%; }
+</style>
+</head>
+<body>
+
+<!-- Top Bar -->
+<div class="topbar">
+  <div class="brand">
+    <div class="logo">📡</div>
+    <div>
+      <div class="brand-title">AirPlay JM</div>
+      <div class="brand-sub">Free macOS UxPlay Receiver</div>
+    </div>
+    <div id="statusPill" class="pill" style="margin-left:10px;">
+      <span class="dot"></span>
+      <span id="statusText">Starting...</span>
+    </div>
+    <div class="pill">
+      <span style="color:var(--muted);">Name:</span>
+      <span id="topNameText" style="color:var(--accent);">AirPlay JM Mac</span>
+      <button class="small" onclick="focusRename()">Rename</button>
+    </div>
+  </div>
+
+  <div id="feedbackText" class="feedback"></div>
+
+  <div class="btn-row">
+    <button onclick="apiPost('/api/server/restart', {}, 'Restarting AirPlay server...')">↻ Restart</button>
+    <button id="startStopBtn" onclick="toggleServer()">⏹ Stop</button>
+    <button class="primary" onclick="toggleSettings()">⚙ Settings</button>
+  </div>
+</div>
+
+<!-- Main Content -->
+<div class="main">
+  <div class="stage">
+    <div class="standby-card">
+      <div class="big-icon">📡</div>
+      <h2 id="stageHeading">Ready for AirPlay Mirroring</h2>
+      <div id="stageSubtitle" class="standby-name">Broadcasting as "AirPlay JM Mac"</div>
+      <div class="standby-desc">
+        On your iPhone or iPad, open <b>Control Center → Screen Mirroring</b> and select this Mac.
+        UxPlay opens the mirrored video in its own window using macOS VideoToolbox hardware decoding.
+      </div>
+
+      <div id="missingDepsBanner" class="warn-banner"></div>
+
+      <div class="sub-box">
+        <label for="quickRenameInput">Quick Rename AirPlay Receiver</label>
+        <div class="inline-row">
+          <input id="quickRenameInput" type="text" placeholder="Enter AirPlay name..." onkeydown="if(event.key==='Enter') applyQuickRename()">
+          <button class="primary" style="white-space:nowrap;" onclick="applyQuickRename()">Rename AirPlay</button>
+        </div>
+      </div>
+
+      <div class="sub-box">
+        <div id="standbyAudioLine" class="info-line">🔊 Audio Output: System Default Output</div>
+        <div id="standbyVideoLine" class="info-line muted">⚡ 1920x1080 @ 60 FPS • vtdec_hw + osxvideosink • Low-Latency ON</div>
+      </div>
+
+      <button class="primary full-btn" onclick="applyLowLatencyPreset()">⚡ Apply Low-Latency Anti-Lag Mac Preset (60 FPS + VideoToolbox)</button>
+    </div>
+  </div>
+
+  <!-- Collapsible Settings Sidebar -->
+  <div id="settingsSidebar" class="sidebar">
+    <div class="sidebar-header">
+      <span>⚙ Settings Menu</span>
+      <button class="small" style="background:transparent;border:none;color:var(--muted);" onclick="toggleSettings()">✕</button>
+    </div>
+
+    <div class="sidebar-scroll">
+      <!-- 1. Rename AirPlay -->
+      <div class="section">
+        <div class="section-head"><span class="section-title">1. AirPlay Name (Rename)</span></div>
+        <div class="field">
+          <div class="field-label"><span>AirPlay Receiver Name</span></div>
+          <input id="airPlayNameInput" type="text">
+        </div>
+        <div class="field">
+          <label class="toggle"><input id="hideHostnameCheck" type="checkbox"> Hide @Hostname suffix (-nh)</label>
+        </div>
+        <button class="primary full-btn" onclick="applyNameOnly()">Apply Name &amp; Restart</button>
+      </div>
+
+      <!-- 2. Audio & Output Device -->
+      <div class="section">
+        <div class="section-head">
+          <span class="section-title">2. Audio &amp; Output Device</span>
+          <button class="small" onclick="loadDevices(true)">🔄 Refresh</button>
+        </div>
+        <div class="field">
+          <label class="toggle"><input id="audioEnabledCheck" type="checkbox"> Enable AirPlay Audio</label>
+        </div>
+        <div class="field">
+          <div class="field-label"><span>macOS Audio Output Device</span></div>
+          <select id="audioOutputSelect"></select>
+        </div>
+        <div class="field">
+          <div class="field-label"><span>Playback Volume</span><span id="volPctText">100%</span></div>
+          <input id="volumeSlider" type="range" min="0" max="100" value="100" oninput="document.getElementById('volPctText').textContent=this.value+'%'">
+        </div>
+        <div class="field">
+          <div class="field-label"><span>Audio Latency (-al, lower = less lag)</span><span id="alText">0.10s</span></div>
+          <input id="audioLatencySlider" type="range" min="5" max="30" value="10" oninput="document.getElementById('alText').textContent=(this.value/100).toFixed(2)+'s'">
+        </div>
+        <button class="primary full-btn" onclick="saveAndRestart('Audio output updated — restarting...')">Apply Audio Output</button>
+      </div>
+
+      <!-- 3. Performance & Anti-Lag -->
+      <div class="section">
+        <div class="section-head"><span class="section-title">3. Performance &amp; Anti-Lag (macOS)</span></div>
+        <div class="grid-2 field">
+          <div>
+            <div class="field-label"><span>Resolution</span></div>
+            <select id="resolutionSelect">
+              <option value="1280x720">1280x720 (Fastest)</option>
+              <option value="1920x1080">1920x1080 (HD)</option>
+              <option value="2560x1440">2560x1440</option>
+              <option value="3840x2160">3840x2160 (4K H.265)</option>
+            </select>
+          </div>
+          <div>
+            <div class="field-label"><span>Frame Rate</span></div>
+            <select id="fpsSelect">
+              <option value="60">60 FPS (Smooth)</option>
+              <option value="30">30 FPS</option>
+            </select>
+          </div>
+        </div>
+        <div class="field">
+          <div class="field-label"><span>Video Decoder (Hardware fixes lag)</span></div>
+          <select id="decoderSelect">
+            <option value="vtdec_hw">Apple VideoToolbox Hardware (vtdec_hw)</option>
+            <option value="vtdec">Apple VideoToolbox (vtdec)</option>
+            <option value="auto">Auto (decodebin)</option>
+            <option value="avdec_h264">Software (avdec_h264)</option>
+          </select>
+        </div>
+        <div class="field">
+          <div class="field-label"><span>macOS Video Sink</span></div>
+          <select id="sinkSelect">
+            <option value="osxvideosink">osxvideosink (Native Recommended)</option>
+            <option value="glimagesink">glimagesink (OpenGL)</option>
+            <option value="autovideosink">autovideosink (Auto)</option>
+          </select>
+        </div>
+        <div class="field">
+          <label class="toggle"><input id="lowLatencyCheck" type="checkbox"> Low-Latency Mode (-vsync no, reduces delay)</label>
+        </div>
+        <div class="field">
+          <div class="field-label"><span>Rotation / Flip</span></div>
+          <select id="flipSelect">
+            <option value="None">None</option>
+            <option value="Rotate 90° Right (-r R)">Rotate 90° Right (-r R)</option>
+            <option value="Rotate 90° Left (-r L)">Rotate 90° Left (-r L)</option>
+            <option value="Flip Horizontal (-f H)">Flip Horizontal (-f H)</option>
+            <option value="Flip Vertical (-f V)">Flip Vertical (-f V)</option>
+            <option value="Invert 180° (-f I)">Invert 180° (-f I)</option>
+          </select>
+        </div>
+        <div class="field">
+          <div class="field-label"><span>Optional 4-Digit PIN (blank = none)</span></div>
+          <input id="pinInput" type="text" maxlength="4" placeholder="e.g. 1234">
+        </div>
+      </div>
+
+      <!-- 4. Capture -->
+      <div class="section">
+        <div class="section-head"><span class="section-title">4. Phone Capture</span></div>
+        <div class="field"><span style="font-size:12px;color:var(--muted);">Screenshots use the mirrored phone window. Recordings save the phone's video and AirPlay audio directly.</span></div>
+        <div class="field">
+          <button class="full-btn" onclick="apiPost('/api/captures/open', {}, 'Opened Captures folder')">📂 Open Captures Folder</button>
+        </div>
+      </div>
+
+      <!-- 5. Live Logs -->
+      <div class="section">
+        <div class="section-head"><span class="section-title">5. Live UxPlay Logs</span></div>
+        <div id="logsBox" class="logs-box">Waiting for logs...</div>
+      </div>
+    </div>
+
+    <div class="sidebar-footer">
+      <button class="primary full-btn" style="padding:10px;" onclick="saveAndRestart('Settings saved — restarting AirPlay receiver...')">💾 Save All &amp; Restart AirPlay</button>
+    </div>
+  </div>
+</div>
+
+<!-- Bottom Media Toolbar -->
+<div class="bottombar">
+  <div class="btn-row">
+    <button style="border-color:var(--accent);" onclick="takeScreenshot()">📸 Screenshot</button>
+    <button id="recordBtn" class="danger" onclick="toggleRecording()">⏺ Record Phone</button>
+    <div id="recBadge" class="rec-badge">
+      <span class="rec-dot"></span>
+      <span id="recTimer">00:00</span>
+    </div>
+    <button onclick="apiPost('/api/captures/open', {}, 'Opened Captures folder')">📂 Open Captures</button>
+  </div>
+
+  <div style="font-size:12px; color:var(--muted);" id="bottomAudioSummary">🔊 System Default Output</div>
+</div>
+
+<script>
+let currentState = null;
+let loadedOnce = false;
+let devicesCache = { audioOutputs: [], screens: [], mics: [] };
+
+function showFeedback(msg) {
+  document.getElementById('feedbackText').textContent = msg;
+}
+
+function toggleSettings() {
+  document.getElementById('settingsSidebar').classList.toggle('hidden');
+}
+
+function focusRename() {
+  document.getElementById('settingsSidebar').classList.remove('hidden');
+  const el = document.getElementById('airPlayNameInput');
+  el.focus();
+  el.select();
+}
+
+async function apiPost(url, body, feedbackMsg) {
+  try {
+    const data = await window.airplay.invoke(url, body || {});
+    if (!data.ok) {
+      showFeedback('Error: ' + (data.error || 'Request failed'));
+      return null;
+    }
+    if (feedbackMsg) showFeedback(feedbackMsg);
+    if (data.state) renderState(data.state);
+    return data;
+  } catch (e) {
+    showFeedback('Connection error: ' + e.message);
+    return null;
+  }
+}
+
+async function loadDevices(showToast) {
+  try {
+    devicesCache = await window.airplay.invoke('/api/devices');
+    populateDeviceSelects();
+    if (showToast) showFeedback('Refreshed macOS audio & microphone devices.');
+  } catch (e) {
+    showFeedback('Failed to list devices: ' + e.message);
+  }
+}
+
+function populateDeviceSelects() {
+  const s = currentState ? currentState.settings : null;
+
+  const outSel = document.getElementById('audioOutputSelect');
+  outSel.innerHTML = '';
+  for (const d of devicesCache.audioOutputs) {
+    const opt = document.createElement('option');
+    opt.value = d.id;
+    opt.textContent = d.name;
+    outSel.appendChild(opt);
+  }
+  if (s) outSel.value = s.audioOutputDeviceId || '';
+
+}
+
+function populateSettingsForm(s) {
+  document.getElementById('airPlayNameInput').value = s.airPlayName || 'AirPlay JM Mac';
+  document.getElementById('quickRenameInput').value = s.airPlayName || 'AirPlay JM Mac';
+  document.getElementById('hideHostnameCheck').checked = !!s.hideHostname;
+  document.getElementById('audioEnabledCheck').checked = !!s.audioEnabled;
+
+  const vol = Math.round((s.audioVolume ?? 1.0) * 100);
+  document.getElementById('volumeSlider').value = vol;
+  document.getElementById('volPctText').textContent = vol + '%';
+
+  const al = Math.round((s.audioLatencySeconds ?? 0.10) * 100);
+  document.getElementById('audioLatencySlider').value = al;
+  document.getElementById('alText').textContent = (al / 100).toFixed(2) + 's';
+
+  document.getElementById('resolutionSelect').value = s.resolution || '1920x1080';
+  document.getElementById('fpsSelect').value = String(s.fps || 60);
+  document.getElementById('decoderSelect').value = s.videoDecoder || 'vtdec_hw';
+  document.getElementById('sinkSelect').value = s.videoSink || 'osxvideosink';
+  document.getElementById('lowLatencyCheck').checked = !!s.lowLatencyMode;
+  document.getElementById('flipSelect').value = s.videoFlipRotate || 'None';
+  document.getElementById('pinInput').value = s.pinCode || '';
+
+  populateDeviceSelects();
+}
+
+function collectSettingsFromForm() {
+  return {
+    airPlayName: document.getElementById('airPlayNameInput').value.trim() || 'AirPlay JM Mac',
+    hideHostname: document.getElementById('hideHostnameCheck').checked,
+    audioEnabled: document.getElementById('audioEnabledCheck').checked,
+    audioOutputDeviceId: document.getElementById('audioOutputSelect').value,
+    audioVolume: Number(document.getElementById('volumeSlider').value) / 100.0,
+    audioLatencySeconds: Number(document.getElementById('audioLatencySlider').value) / 100.0,
+    resolution: document.getElementById('resolutionSelect').value,
+    fps: Number(document.getElementById('fpsSelect').value),
+    videoDecoder: document.getElementById('decoderSelect').value,
+    videoSink: document.getElementById('sinkSelect').value,
+    lowLatencyMode: document.getElementById('lowLatencyCheck').checked,
+    videoFlipRotate: document.getElementById('flipSelect').value,
+    pinCode: document.getElementById('pinInput').value.trim(),
+  };
+}
+
+function renderState(st) {
+  currentState = st;
+  if (!loadedOnce) {
+    loadedOnce = true;
+    populateSettingsForm(st.settings);
+  }
+
+  const pill = document.getElementById('statusPill');
+  const statusText = document.getElementById('statusText');
+  statusText.textContent = st.status;
+  pill.className = 'pill ' + (st.connectedClient || st.streamResolution ? 'stream' : (st.running ? 'ready' : ''));
+
+  const name = st.settings.airPlayName || 'AirPlay JM Mac';
+  document.getElementById('topNameText').textContent = name;
+  document.getElementById('stageSubtitle').textContent = `Broadcasting as "${name}"`;
+  document.getElementById('stageHeading').textContent = st.connectedClient
+    ? `Mirroring from ${st.connectedClient}`
+    : (st.running ? 'Ready for AirPlay Mirroring' : 'AirPlay Server Stopped');
+
+  document.getElementById('startStopBtn').textContent = st.running ? '⏹ Stop' : '▶ Start';
+
+  const outSel = document.getElementById('audioOutputSelect');
+  const outLabel = !st.settings.audioEnabled
+    ? 'Audio Disabled'
+    : ((outSel.selectedOptions[0] && outSel.selectedOptions[0].textContent) || 'System Default Output');
+  document.getElementById('standbyAudioLine').textContent = '🔊 Audio Output: ' + outLabel;
+  document.getElementById('bottomAudioSummary').textContent = '🔊 ' + outLabel;
+  document.getElementById('standbyVideoLine').textContent =
+    `⚡ ${st.settings.resolution} @ ${st.settings.fps} FPS • ${st.settings.videoDecoder} + ${st.settings.videoSink} • Low-Latency ${st.settings.lowLatencyMode ? 'ON' : 'OFF'}`;
+
+  // Recording UI
+  const recBtn = document.getElementById('recordBtn');
+  const recBadge = document.getElementById('recBadge');
+  if (st.recording) {
+    recBtn.textContent = '⏹ Stop Phone Recording';
+    recBtn.className = 'recording';
+    recBadge.classList.add('active');
+    const mins = String(Math.floor(st.recordingElapsed / 60)).padStart(2, '0');
+    const secs = String(st.recordingElapsed % 60).padStart(2, '0');
+    document.getElementById('recTimer').textContent = `${mins}:${secs}`;
+  } else {
+    recBtn.textContent = '⏺ Record Phone';
+    recBtn.className = 'danger';
+    recBadge.classList.remove('active');
+  }
+
+  // Missing dependency notice
+  const warn = document.getElementById('missingDepsBanner');
+  const missing = [];
+  if (!st.uxplayFound) missing.push('UxPlay');
+  if (missing.length > 0) {
+    warn.style.display = 'block';
+    warn.textContent = 'Missing media tools: ' + missing.join(', ') + (st.bundledRuntime ? '. Reinstall AirPlay JM.' : '. Build the bundled runtime first.');
+  } else {
+    warn.style.display = 'none';
+  }
+
+  const logsBox = document.getElementById('logsBox');
+  const atBottom = logsBox.scrollTop + logsBox.clientHeight >= logsBox.scrollHeight - 25;
+  logsBox.textContent = (st.logs || []).join('\n');
+  if (atBottom) logsBox.scrollTop = logsBox.scrollHeight;
+}
+
+async function applyQuickRename() {
+  const val = document.getElementById('quickRenameInput').value.trim();
+  if (!val) return showFeedback('AirPlay name cannot be empty.');
+  document.getElementById('airPlayNameInput').value = val;
+  await apiPost('/api/settings', { airPlayName: val, _restart: true }, `Renamed AirPlay to "${val}" — restarting...`);
+}
+
+async function applyNameOnly() {
+  const val = document.getElementById('airPlayNameInput').value.trim();
+  if (!val) return showFeedback('AirPlay name cannot be empty.');
+  document.getElementById('quickRenameInput').value = val;
+  await apiPost('/api/settings', {
+    airPlayName: val,
+    hideHostname: document.getElementById('hideHostnameCheck').checked,
+    _restart: true
+  }, `Renamed AirPlay to "${val}" — restarting...`);
+}
+
+async function applyLowLatencyPreset() {
+  document.getElementById('resolutionSelect').value = '1920x1080';
+  document.getElementById('fpsSelect').value = '60';
+  document.getElementById('decoderSelect').value = 'vtdec_hw';
+  document.getElementById('sinkSelect').value = 'osxvideosink';
+  document.getElementById('lowLatencyCheck').checked = true;
+  document.getElementById('audioLatencySlider').value = 8;
+  document.getElementById('alText').textContent = '0.08s';
+  await saveAndRestart('⚡ Applied Low-Latency Mac Preset (60 FPS + VideoToolbox + -vsync no)!');
+}
+
+async function saveAndRestart(msg) {
+  const payload = collectSettingsFromForm();
+  payload._restart = true;
+  await apiPost('/api/settings', payload, msg || 'Settings saved — restarting...');
+}
+
+async function saveQuietSettings() {
+  const payload = collectSettingsFromForm();
+  payload._restart = false;
+  await apiPost('/api/settings', payload, '');
+}
+
+async function toggleServer() {
+  if (currentState && currentState.running) {
+    await apiPost('/api/server/stop', {}, 'AirPlay server stopped.');
+  } else {
+    await apiPost('/api/server/start', {}, 'Starting AirPlay server...');
+  }
+}
+
+async function takeScreenshot() {
+  showFeedback('Capturing the mirrored phone window...');
+  const data = await apiPost('/api/screenshot', {}, null);
+  if (data && data.ok) {
+    showFeedback('Phone screenshot saved & copied to clipboard: ' + data.fileName);
+  }
+}
+
+async function toggleRecording() {
+  if (currentState && currentState.recording) {
+    showFeedback('Finalizing phone video and audio...');
+    const data = await apiPost('/api/record/stop', {}, null);
+    if (data && data.ok) showFeedback('Recording saved: ' + data.fileName);
+  } else {
+    const data = await apiPost('/api/record/start', {}, 'Recording the phone video and AirPlay audio...');
+    if (data && data.ok) pollState();
+  }
+}
+
+async function pollState() {
+  try {
+    const st = await window.airplay.invoke('/api/state');
+    renderState(st);
+  } catch (_) {}
+}
+
+(async () => {
+  await loadDevices(false);
+  await pollState();
+  setInterval(pollState, 1000);
+})();
+</script>
+</body>
+</html>

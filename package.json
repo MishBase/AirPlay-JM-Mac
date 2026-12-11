@@ -1,0 +1,37 @@
+{
+  "name": "airplay-jm-mac",
+  "version": "1.0.2",
+  "description": "AirPlay receiver controller for macOS",
+  "main": "main.js",
+  "author": "AirPlay JM",
+  "license": "MIT",
+  "scripts": {
+    "start": "electron .",
+    "pack": "npm run bundle:runtime && electron-builder --mac dir --arm64",
+    "dist": "npm run bundle:runtime && electron-builder --mac dmg zip --arm64",
+    "bundle:runtime": "node scripts/build-uxplay.js && node scripts/bundle-runtime.js",
+    "check": "node --check main.js && node --check preload.js && node --check controller.js && node --check scripts/build-uxplay.js && node --check scripts/bundle-runtime.js"
+  },
+  "devDependencies": {
+    "electron": "^39.2.7",
+    "electron-builder": "^26.0.12"
+  },
+  "build": {
+    "appId": "com.airplayjm.mac",
+    "productName": "AirPlay JM",
+    "asar": true,
+    "files": ["main.js", "preload.js", "controller.js", "ui/**/*", "package.json"],
+    "extraResources": [{ "from": "vendor/arm64", "to": "runtime" }],
+    "directories": { "output": "dist" },
+    "mac": {
+      "category": "public.app-category.video",
+      "icon": "resources/icon.icns",
+      "target": ["dmg", "zip"],
+      "hardenedRuntime": false,
+      "identity": "-",
+      "extendInfo": {
+        "NSScreenCaptureDescription": "AirPlay JM captures the mirrored phone window when you request a screenshot."
+      }
+    }
+  }
+}
